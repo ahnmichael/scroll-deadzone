@@ -1,0 +1,22 @@
+# Scroll Dead Zone Filter - udev rules
+# =====================================
+# This rule tells libinput and X11 to IGNORE the real Logitech M325 mouse.
+# Our scroll-deadzone filter will create a virtual device that they WILL use.
+#
+# The real device is still accessible via evdev for our filter script.
+
+# Match Logitech M325 mouse (via Unifying Receiver)
+# Vendor: 046d (Logitech), Product: 4094 (M325 via Unifying)
+ACTION=="add|change", KERNEL=="event*", ATTRS{name}=="Logitech M325", \
+    ENV{LIBINPUT_IGNORE_DEVICE}="1", \
+    ENV{ID_INPUT}="", \
+    ENV{ID_INPUT_MOUSE}="", \
+    ENV{ID_INPUT_POINTINGSTICK}=""
+
+# Also match by vendor/product ID as fallback
+ACTION=="add|change", KERNEL=="event*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="4094", \
+    ENV{LIBINPUT_IGNORE_DEVICE}="1", \
+    ENV{ID_INPUT}="", \
+    ENV{ID_INPUT_MOUSE}="", \
+    ENV{ID_INPUT_POINTINGSTICK}=""
+
