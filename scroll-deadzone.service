@@ -2,14 +2,12 @@
 Description=Scroll Dead Zone Filter for Logitech M325 Mouse
 Documentation=file:///usr/local/share/doc/scroll-deadzone/README.md
 
-# Start early, before the display manager
-# This ensures our virtual device exists before X11/Wayland starts
-DefaultDependencies=no
-After=systemd-udevd.service
-Before=display-manager.service gdm.service sddm.service lightdm.service
+# Start after basic system is up - no need to start before display manager
+# since we now support hot-plugging
+After=systemd-udevd.service multi-user.target
 
-# Restart on failure
-StartLimitIntervalSec=60
+# Restart on failure with reasonable limits
+StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
@@ -17,9 +15,9 @@ Type=simple
 ExecStart=/usr/local/bin/scroll-deadzone
 ExecStop=/bin/kill -TERM $MAINPID
 
-# Restart policy
+# Restart policy - always restart since we handle device absence gracefully
 Restart=on-failure
-RestartSec=2
+RestartSec=5
 
 # Security hardening
 NoNewPrivileges=no
@@ -35,4 +33,3 @@ SyslogIdentifier=scroll-deadzone
 
 [Install]
 WantedBy=multi-user.target
-

@@ -5,10 +5,12 @@ Scroll Dead Zone Filter for Logitech M325 Mouse
 Filters small accidental scroll events using a dead zone threshold.
 
 This script:
-1. Grabs exclusive access to the real Logitech M325 mouse
-2. Creates a virtual mouse device that applications will use
-3. Passes through all events EXCEPT scroll, which gets filtered
-4. Only emits scroll events when accumulated movement exceeds threshold
+1. Waits for the Logitech M325 mouse to be connected (hot-plug support)
+2. Grabs exclusive access to the real mouse
+3. Creates a virtual mouse device that applications will use
+4. Passes through all events EXCEPT scroll, which gets filtered
+5. Only emits scroll events when accumulated movement exceeds threshold
+6. Automatically reconnects if the mouse is unplugged and re-plugged
 
 The real device is blocked from libinput/X11 via udev rules, so this
 virtual device becomes the ONLY mouse input source.
@@ -23,6 +25,7 @@ import time
 import signal
 import threading
 import argparse
+import select
 from pathlib import Path
 
 try:
@@ -32,6 +35,13 @@ except ImportError:
     print("ERROR: python3-evdev not installed.")
     print("Install with: sudo apt install python3-evdev")
     sys.exit(1)
+
+# Try to import pyinotify for device monitoring (optional)
+try:
+    import pyinotify
+    HAS_INOTIFY = True
+except ImportError:
+    HAS_INOTIFY = False
 
 
 # =============================================================================
@@ -66,6 +76,9 @@ PID_FILE = "/run/scroll-deadzone.pid"
 
 # Config file location
 CONFIG_FILE = "/etc/scroll-deadzone.conf"
+
+# How often to poll for device when waiting (seconds)
+DEVICE_POLL_INTERVAL = 2.0
 
 
 # =============================================================================
@@ -116,6 +129,7 @@ class ScrollDeadzoneFilter:
         self.device = None
         self.uinput = None
         self.running = False
+        self.filtering_active = False
         
         # Accumulator state (hi-res only - we ignore standard wheel events)
         self.accumulator_hi_res = 0
@@ -128,6 +142,10 @@ class ScrollDeadzoneFilter:
         """Print message if verbose mode is enabled."""
         if self.verbose:
             print(message, flush=True)
+    
+    def info(self, message):
+        """Print informational message (always shown)."""
+        print(message, flush=True)
         
     def find_device(self):
         """Find the Logitech M325 mouse device."""
@@ -135,20 +153,38 @@ class ScrollDeadzoneFilter:
         if os.path.exists(DEVICE_BY_ID):
             try:
                 device = InputDevice(DEVICE_BY_ID)
-                print(f"Found device via by-id: {device.name}")
+                self.info(f"Found device via by-id: {device.name}")
                 return device
             except Exception as e:
-                print(f"Warning: Could not open {DEVICE_BY_ID}: {e}")
+                self.log(f"Warning: Could not open {DEVICE_BY_ID}: {e}")
         
         # Fallback: search by name
         for path in evdev.list_devices():
             try:
                 device = InputDevice(path)
                 if DEVICE_NAME_MATCH in device.name:
-                    print(f"Found device via name search: {device.name} at {path}")
+                    self.info(f"Found device via name search: {device.name} at {path}")
                     return device
             except Exception:
                 continue
+        
+        return None
+    
+    def wait_for_device(self):
+        """Wait for the device to appear, polling periodically."""
+        self.info("Waiting for Logitech M325 mouse to be connected...")
+        self.info(f"  (checking every {DEVICE_POLL_INTERVAL}s)")
+        
+        while self.running:
+            device = self.find_device()
+            if device:
+                return device
+            
+            # Sleep in small increments to allow for clean shutdown
+            sleep_remaining = DEVICE_POLL_INTERVAL
+            while sleep_remaining > 0 and self.running:
+                time.sleep(min(0.5, sleep_remaining))
+                sleep_remaining -= 0.5
         
         return None
     
@@ -171,8 +207,36 @@ class ScrollDeadzoneFilter:
             vendor=self.device.info.vendor,
             product=self.device.info.product,
         )
-        print(f"Created virtual device: {VIRTUAL_DEVICE_NAME}")
-        print(f"Virtual device path: {self.uinput.device.path}")
+        self.info(f"Created virtual device: {VIRTUAL_DEVICE_NAME}")
+        self.log(f"Virtual device path: {self.uinput.device.path}")
+    
+    def cleanup_device(self):
+        """Clean up current device resources (but keep service running)."""
+        self.filtering_active = False
+        
+        if self.reset_timer:
+            self.reset_timer.cancel()
+            self.reset_timer = None
+        
+        if self.device:
+            try:
+                self.device.ungrab()
+                self.log("Released device grab.")
+            except Exception:
+                pass
+            self.device = None
+        
+        if self.uinput:
+            try:
+                self.uinput.close()
+                self.log("Closed virtual device.")
+            except Exception:
+                pass
+            self.uinput = None
+        
+        # Reset accumulator
+        with self.lock:
+            self.accumulator_hi_res = 0
     
     def reset_accumulator(self):
         """Reset the scroll accumulator after timeout."""
@@ -238,55 +302,14 @@ class ScrollDeadzoneFilter:
         
         return False, 0, 0
     
-    def run(self):
-        """Main event loop."""
-        print("=" * 60)
-        print("Scroll Dead Zone Filter")
-        print("=" * 60)
-        print(f"Threshold: {self.threshold} hi-res units")
-        print(f"Timeout: {self.timeout}s")
-        print(f"Verbose: {self.verbose}")
-        print()
-        
-        # Find device
-        self.device = self.find_device()
-        if not self.device:
-            print("ERROR: Could not find Logitech M325 mouse!")
-            print("Make sure the mouse is connected.")
-            print()
-            print("Available devices:")
-            for path in evdev.list_devices():
-                try:
-                    d = InputDevice(path)
-                    print(f"  {path}: {d.name}")
-                except:
-                    pass
-            sys.exit(1)
-        
-        # Create virtual device
-        self.create_virtual_device()
-        
-        # Grab the real device (exclusive access)
-        try:
-            self.device.grab()
-            print(f"Grabbed exclusive access to: {self.device.name}")
-        except Exception as e:
-            print(f"ERROR: Could not grab device: {e}")
-            print("Make sure you're running as root and no other process has the device.")
-            sys.exit(1)
-        
-        # Write PID file
-        try:
-            with open(PID_FILE, 'w') as f:
-                f.write(str(os.getpid()))
-        except Exception as e:
-            print(f"Warning: Could not write PID file: {e}")
-        
-        print()
-        print("Filter active. Scroll events will be filtered.")
-        print("-" * 60)
-        
-        self.running = True
+    def filter_device(self):
+        """
+        Run the filter loop for the current device.
+        Returns when device is disconnected or service is stopping.
+        """
+        self.filtering_active = True
+        self.info("Filter active. Scroll events will be filtered.")
+        self.info("-" * 60)
         
         try:
             for event in self.device.read_loop():
@@ -308,39 +331,88 @@ class ScrollDeadzoneFilter:
                     if event.type != ecodes.EV_SYN:
                         self.uinput.syn()
                         
-        except KeyboardInterrupt:
-            print("\nReceived interrupt signal.")
         except IOError as e:
-            if e.errno == 19:  # No such device
-                print("\nDevice disconnected.")
+            if e.errno == 19:  # No such device (ENODEV)
+                self.info("\nDevice disconnected.")
             else:
-                print(f"\nIO Error: {e}")
+                self.info(f"\nIO Error: {e}")
+        except OSError as e:
+            self.info(f"\nOS Error (device likely disconnected): {e}")
         except Exception as e:
-            print(f"\nError in event loop: {e}")
+            self.info(f"\nError in event loop: {e}")
+    
+    def run(self):
+        """Main service loop with hot-plug support."""
+        self.info("=" * 60)
+        self.info("Scroll Dead Zone Filter")
+        self.info("=" * 60)
+        self.info(f"Threshold: {self.threshold} hi-res units")
+        self.info(f"Timeout: {self.timeout}s")
+        self.info(f"Verbose: {self.verbose}")
+        self.info(f"Hot-plug: enabled")
+        print(flush=True)
+        
+        # Write PID file
+        try:
+            with open(PID_FILE, 'w') as f:
+                f.write(str(os.getpid()))
+        except Exception as e:
+            self.log(f"Warning: Could not write PID file: {e}")
+        
+        self.running = True
+        
+        try:
+            while self.running:
+                # Try to find device
+                self.device = self.find_device()
+                
+                if not self.device:
+                    # Device not found - wait for it
+                    self.device = self.wait_for_device()
+                    if not self.device:
+                        # Service is stopping
+                        break
+                
+                # Device found - set up filtering
+                try:
+                    self.create_virtual_device()
+                    
+                    # Grab the real device (exclusive access)
+                    self.device.grab()
+                    self.info(f"Grabbed exclusive access to: {self.device.name}")
+                    print(flush=True)
+                    
+                    # Run the filter loop (blocks until disconnect or shutdown)
+                    self.filter_device()
+                    
+                except PermissionError as e:
+                    self.info(f"ERROR: Permission denied: {e}")
+                    self.info("Make sure you're running as root.")
+                    break
+                except Exception as e:
+                    self.info(f"ERROR setting up device: {e}")
+                
+                # Clean up this device session
+                self.cleanup_device()
+                
+                if self.running:
+                    print(flush=True)
+                    self.info("Will wait for device to be reconnected...")
+                    print(flush=True)
+                    # Small delay before checking again
+                    time.sleep(1)
+                    
+        except KeyboardInterrupt:
+            self.info("\nReceived interrupt signal.")
         finally:
             self.cleanup()
     
     def cleanup(self):
-        """Clean up resources."""
-        print("\nCleaning up...")
+        """Clean up all resources."""
+        self.info("\nShutting down...")
         self.running = False
         
-        if self.reset_timer:
-            self.reset_timer.cancel()
-        
-        if self.device:
-            try:
-                self.device.ungrab()
-                print("Released device grab.")
-            except Exception:
-                pass
-        
-        if self.uinput:
-            try:
-                self.uinput.close()
-                print("Closed virtual device.")
-            except Exception:
-                pass
+        self.cleanup_device()
         
         # Remove PID file
         try:
@@ -349,7 +421,7 @@ class ScrollDeadzoneFilter:
         except Exception:
             pass
         
-        print("Cleanup complete.")
+        self.info("Cleanup complete.")
     
     def stop(self):
         """Signal the filter to stop."""
@@ -362,10 +434,9 @@ _filter_instance = None
 def signal_handler(signum, frame):
     """Handle termination signals."""
     global _filter_instance
-    print(f"\nReceived signal {signum}")
+    print(f"\nReceived signal {signum}", flush=True)
     if _filter_instance:
         _filter_instance.stop()
-    sys.exit(0)
 
 
 def main():
@@ -385,6 +456,11 @@ Configuration file (/etc/scroll-deadzone.conf):
   threshold=90
   timeout=0.3
   verbose=false
+
+Hot-plug support:
+  The service will start even if the mouse is not connected.
+  When the mouse is plugged in, filtering will begin automatically.
+  If the mouse is unplugged, the service will wait for it to be reconnected.
 """
     )
     parser.add_argument('-t', '--threshold', type=int, 
@@ -427,4 +503,3 @@ Configuration file (/etc/scroll-deadzone.conf):
 
 if __name__ == "__main__":
     main()
-

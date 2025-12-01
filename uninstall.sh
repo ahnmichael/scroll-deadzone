@@ -87,3 +87,6 @@ echo "To remove it manually (if not needed):"
 echo "  sudo apt remove python3-evdev"
 echo
 
+
+
+

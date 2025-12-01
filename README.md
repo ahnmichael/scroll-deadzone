@@ -201,3 +201,6 @@ MIT License - feel free to modify and distribute.
 
 Created to solve the Logitech M325 scroll sensitivity issue on Linux.
 
+
+
+

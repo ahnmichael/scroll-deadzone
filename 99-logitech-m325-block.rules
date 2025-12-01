@@ -20,3 +20,6 @@ ACTION=="add|change", KERNEL=="event*", ATTRS{idVendor}=="046d", ATTRS{idProduct
     ENV{ID_INPUT_MOUSE}="", \
     ENV{ID_INPUT_POINTINGSTICK}=""
 
+
+
+
